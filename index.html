@@ -252,6 +252,14 @@ async function sendBook(b, data, chunkRef) {
 
   let sent = 0, lastAck = Date.now(), lastAckVal = 0;
   const writeNR = (data.writeValueWithoutResponse ? data.writeValueWithoutResponse : data.writeValue).bind(data);
+  // iOS drops write-without-response packets when its queue fills. Every BARRIER-th
+  // packet goes with response: it is delivered after the queued ones, so awaiting it
+  // paces the stream. Older firmware lacks "write" on DATA, so it is skipped there.
+  const canBarrier = !!(data.properties && data.properties.write);
+  const writeR = (data.writeValueWithResponse ? data.writeValueWithResponse : data.writeValue).bind(data);
+  const BARRIER = 8;
+  let packet = 0;
+  log('DATA: ' + (canBarrier ? 'con pausas cada ' + BARRIER + ' paquetes' : 'sin pausas') + ', paquete ' + chunkRef.size + ' bytes');
   while (sent < bytes.length) {
     if (acked !== lastAckVal) { lastAckVal = acked; lastAck = Date.now(); }
     if (sent - acked >= WINDOW) {
@@ -261,7 +269,8 @@ async function sendBook(b, data, chunkRef) {
     }
     const n = Math.min(chunkRef.size, bytes.length - sent);
     try {
-      await writeNR(bytes.subarray(sent, sent + n));
+      const chunk = bytes.subarray(sent, sent + n);
+      if (canBarrier && ++packet % BARRIER === 0) await writeR(chunk); else await writeNR(chunk);
     } catch (err) {
       log('envío falló (' + n + ' bytes): ' + (err.message || err));
       if (chunkRef.size > 20) { chunkRef.size = 20; continue; }   // small MTU: fall back to the minimum packet
@@ -269,7 +278,7 @@ async function sendBook(b, data, chunkRef) {
     }
     sent += n;
     const pct = Math.floor(sent * 100 / bytes.length);
-    if (pct !== b.pct) { b.pct = pct; b.note = `Enviando… ${pct}%`; render(); }
+    if (pct !== b.pct) { b.pct = pct; b.note = `Enviando… ${pct}%`; render(); if (pct % 10 === 0) log(`enviado ${pct}% (${sent} bytes, confirmados ${acked})`); }
   }
   await writeCtrl('E');
   const res = await waitFor(m => m.startsWith('OK|') || m.startsWith('ER|'), 30000, 'No llegó la confirmación');
