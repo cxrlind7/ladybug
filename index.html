@@ -274,6 +274,7 @@ async function sendBook(b, data, chunkRef) {
       if (canBarrier && ++packet % BARRIER === 0) await writeR(chunk); else await writeNR(chunk);
     } catch (err) {
       log('envío falló (' + n + ' bytes): ' + (err.message || err));
+      err.message = 'paquete ' + n + 'B: ' + (err.message || err);
       if (chunkRef.size > 20) { chunkRef.size = 20; continue; }   // small MTU: fall back to the minimum packet
       throw err;
     }
@@ -316,7 +317,8 @@ $('send').onclick = async () => {
       catch (e) {
         todo[i].state = 'error'; todo[i].note = e.message || 'Error'; bad++; render(); log('error: ' + (e.message || e));
         if (!device.gatt.connected) break;
-        try { await writeCtrl('C'); } catch (_) {}
+        // The reader logs the first 40 characters of each command: send the reason along.
+        try { await writeCtrl('C|' + String(e.message || e).slice(0, 100)); } catch (_) {}
       }
     }
     try { device.gatt.disconnect(); } catch (_) {}
