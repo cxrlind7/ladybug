@@ -269,7 +269,8 @@ async function sendBook(b, data, chunkRef) {
     }
     const n = Math.min(chunkRef.size, bytes.length - sent);
     try {
-      const chunk = bytes.subarray(sent, sent + n);
+      // A copy, not a view: some iOS Web Bluetooth browsers send the whole underlying buffer of a view.
+      const chunk = bytes.slice(sent, sent + n);
       if (canBarrier && ++packet % BARRIER === 0) await writeR(chunk); else await writeNR(chunk);
     } catch (err) {
       log('envío falló (' + n + ' bytes): ' + (err.message || err));
