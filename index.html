@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#f4f2ee">
+<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
 <title>ladybug</title>
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="icon.png">
@@ -53,6 +54,7 @@
   .tip { margin:4px 0 0; color:var(--muted); font-size:13.5px; }
   .diag { margin-top:18px; font-size:12.5px; color:var(--muted); }
   .diag pre { white-space:pre-wrap; word-break:break-all; background:#ebe8e1; border-radius:10px; padding:10px; max-height:240px; overflow:auto; font-size:11.5px; }
+  .ver { display:block; color:var(--muted); font-size:11px; margin:-16px 0 18px; }
   [hidden] { display:none !important; }
 </style>
 </head>
@@ -85,6 +87,7 @@
     <svg viewBox="0 0 100 100"><use href="#bug"/></svg>
     <h1>ladybug</h1>
     <p>Envía libros a tu lector por Bluetooth</p>
+    <small class="ver">versión 6</small>
   </div>
 
   <div class="warn" id="noBt" hidden>
@@ -236,8 +239,10 @@ async function writeCtrl(text) {
   await (ctrlChr.writeValueWithResponse ? ctrlChr.writeValueWithResponse(v) : ctrlChr.writeValue(v));
 }
 
-async function sendBook(b, data, chunkRef) {
-  b.state = 'sending'; b.pct = 0; b.note = 'Preparando…'; render();
+// mode 'fast': writes without response, with a confirmed write every BARRIER packets.
+// mode 'safe': every packet confirmed (slower, but nothing can be dropped).
+async function sendBook(b, data, mode) {
+  b.state = 'sending'; b.pct = 0; b.note = mode === 'safe' ? 'Reintentando en modo seguro…' : 'Preparando…'; render();
   const bytes = new Uint8Array(await b.file.arrayBuffer());
   const crc = crc32(bytes).toString(16);
   let name = b.file.name.replace(/[\/|]/g, ' ');
@@ -250,37 +255,31 @@ async function sendBook(b, data, chunkRef) {
   const r = await waitFor(m => m === 'R' || m.startsWith('ER|'), 15000, 'El lector no respondió');
   if (r.startsWith('ER|')) throw new Error(r.slice(3));
 
-  let sent = 0, lastAck = Date.now(), lastAckVal = 0;
+  const canConfirm = !!(data.properties && data.properties.write);
   const writeNR = (data.writeValueWithoutResponse ? data.writeValueWithoutResponse : data.writeValue).bind(data);
-  // iOS drops write-without-response packets when its queue fills. Every BARRIER-th
-  // packet goes with response: it is delivered after the queued ones, so awaiting it
-  // paces the stream. Older firmware lacks "write" on DATA, so it is skipped there.
-  const canBarrier = !!(data.properties && data.properties.write);
   const writeR = (data.writeValueWithResponse ? data.writeValueWithResponse : data.writeValue).bind(data);
-  const BARRIER = 8;
-  let packet = 0;
-  log('DATA: ' + (canBarrier ? 'con pausas cada ' + BARRIER + ' paquetes' : 'sin pausas') + ', paquete ' + chunkRef.size + ' bytes');
+  const safe = mode === 'safe' && canConfirm;
+  const BARRIER = 8, CHUNK = safe ? 180 : 180;
+  let packet = 0, sent = 0, lastAck = Date.now(), lastAckVal = 0;
+  log(`modo ${safe ? 'seguro' : 'rápido'}; DATA ${canConfirm ? 'acepta confirmación' : 'sin confirmación'}`);
   while (sent < bytes.length) {
     if (acked !== lastAckVal) { lastAckVal = acked; lastAck = Date.now(); }
     if (sent - acked >= WINDOW) {
-      if (Date.now() - lastAck > 15000) throw new Error('El lector dejó de responder');
+      if (Date.now() - lastAck > 12000) throw new Error(`El lector dejó de responder (${sent} enviados, ${acked} confirmados)`);
       if (notifySeen) await sleep(8); else { await poll(); await sleep(20); }
       continue;
     }
-    const n = Math.min(chunkRef.size, bytes.length - sent);
+    const n = Math.min(CHUNK, bytes.length - sent);
+    // A copy, not a view: some iOS Web Bluetooth browsers send the whole buffer behind a view.
+    const chunk = bytes.slice(sent, sent + n);
     try {
-      // A copy, not a view: some iOS Web Bluetooth browsers send the whole underlying buffer of a view.
-      const chunk = bytes.slice(sent, sent + n);
-      if (canBarrier && ++packet % BARRIER === 0) await writeR(chunk); else await writeNR(chunk);
+      if (safe || (canConfirm && ++packet % BARRIER === 0)) await writeR(chunk); else await writeNR(chunk);
     } catch (err) {
-      log('envío falló (' + n + ' bytes): ' + (err.message || err));
-      err.message = 'paquete ' + n + 'B: ' + (err.message || err);
-      if (chunkRef.size > 20) { chunkRef.size = 20; continue; }   // small MTU: fall back to the minimum packet
-      throw err;
+      throw new Error(`paquete en ${sent}: ${err.message || err}`);
     }
     sent += n;
     const pct = Math.floor(sent * 100 / bytes.length);
-    if (pct !== b.pct) { b.pct = pct; b.note = `Enviando… ${pct}%`; render(); if (pct % 10 === 0) log(`enviado ${pct}% (${sent} bytes, confirmados ${acked})`); }
+    if (pct !== b.pct) { b.pct = pct; b.note = `Enviando… ${pct}%`; render(); if (pct % 10 === 0) log(`enviado ${pct}% (confirmados ${acked})`); }
   }
   await writeCtrl('E');
   const res = await waitFor(m => m.startsWith('OK|') || m.startsWith('ER|'), 30000, 'No llegó la confirmación');
@@ -310,16 +309,22 @@ $('send').onclick = async () => {
     log('conectado; propiedades CTRL: ' + ['read', 'write', 'notify'].filter(p => ctrl.properties && ctrl.properties[p]).join(','));
     ctrl.addEventListener('characteristicvaluechanged', onNotify);
     try { await ctrl.startNotifications(); log('avisos activados'); } catch (e) { log('avisos no disponibles: ' + (e.message || e)); }
-    const chunkRef = { size: 180 };
-    for (let i = 0; i < todo.length; i++) {
+        for (let i = 0; i < todo.length; i++) {
       status('busy', `Enviando ${i + 1} de ${todo.length}. Deja la pantalla encendida.`);
-      try { await sendBook(todo[i], data, chunkRef); ok++; }
-      catch (e) {
-        todo[i].state = 'error'; todo[i].note = e.message || 'Error'; bad++; render(); log('error: ' + (e.message || e));
-        if (!device.gatt.connected) break;
-        // The reader logs the first 40 characters of each command: send the reason along.
-        try { await writeCtrl('C|' + String(e.message || e).slice(0, 100)); } catch (_) {}
+      let done = false;
+      for (const mode of ['fast', 'safe']) {
+        try { await sendBook(todo[i], data, mode); done = true; break; }
+        catch (e) {
+          log(`error (${mode}): ${e.message || e}`);
+          todo[i].note = e.message || 'Error';
+          if (!device.gatt.connected) break;
+          // The reader logs the first 40 characters of each command: send the reason along.
+          try { await writeCtrl('C|' + mode + '|' + String(e.message || e).slice(0, 100)); } catch (_) {}
+          await sleep(500);
+        }
       }
+      if (done) ok++; else { todo[i].state = 'error'; bad++; render(); }
+      if (!device.gatt.connected) break;
     }
     try { device.gatt.disconnect(); } catch (_) {}
   } catch (e) {
