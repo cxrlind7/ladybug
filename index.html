@@ -51,6 +51,8 @@
   .steps li { margin-bottom:14px; }
   .steps .btn { margin-top:8px; text-decoration:none; }
   .tip { margin:4px 0 0; color:var(--muted); font-size:13.5px; }
+  .diag { margin-top:18px; font-size:12.5px; color:var(--muted); }
+  .diag pre { white-space:pre-wrap; word-break:break-all; background:#ebe8e1; border-radius:10px; padding:10px; max-height:240px; overflow:auto; font-size:11.5px; }
   [hidden] { display:none !important; }
 </style>
 </head>
@@ -106,6 +108,8 @@
     <button class="btn pri" id="send" disabled><svg class="icon"><use href="#i-send"/></svg>Enviar a ladybug</button>
     <div class="status" id="status" hidden></div>
   </div>
+
+  <details class="diag"><summary>Diagnóstico</summary><pre id="log">Sin actividad todavía.</pre></details>
 
   <div class="help">
     <h2><svg class="icon"><use href="#i-info"/></svg>Cómo se usa</h2>
@@ -182,36 +186,68 @@ function status(kind, text) {
 const CRC_TABLE = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
 function crc32(bytes) { let c = 0xFFFFFFFF; for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
 
-// Notifications from the reader arrive as text; waiters resolve on matching prefixes.
-let acked = 0, waiters = [];
-function onNotify(e) {
-  const msg = new TextDecoder().decode(e.target.value);
+// Reader messages arrive as notifications. Some iOS browsers (Bluefy) never deliver
+// them, so until one arrives the page polls CTRL, which holds the latest message.
+let acked = 0, waiters = [], notifySeen = false, lastRead = '', ctrlChr = null;
+const dec = new TextDecoder();
+function handleMsg(msg, via) {
+  if (!msg) return;
+  log(`← ${msg} (${via})`);
   if (msg.startsWith('A|')) acked = parseInt(msg.slice(2), 10) || acked;
   waiters = waiters.filter(w => { if (w.test(msg)) { w.resolve(msg); return false; } return true; });
 }
-function waitFor(test, ms, what) {
-  return new Promise((resolve, reject) => {
-    const w = { test, resolve: m => { clearTimeout(t); resolve(m); } };
-    const t = setTimeout(() => { waiters = waiters.filter(x => x !== w); reject(new Error(what)); }, ms);
-    waiters.push(w);
-  });
+function onNotify(e) {
+  const v = (e && e.target && e.target.value) || (ctrlChr && ctrlChr.value);
+  if (!v) return;
+  notifySeen = true;
+  handleMsg(dec.decode(v), 'aviso');
+}
+async function poll() {
+  if (notifySeen || !ctrlChr) return;
+  try {
+    const m = dec.decode(await ctrlChr.readValue());
+    if (m && m !== lastRead) { lastRead = m; handleMsg(m, 'lectura'); }
+  } catch (e) { log('lectura falló: ' + (e.message || e)); }
+}
+async function waitFor(test, ms, what) {
+  let done = null;
+  const w = { test, resolve: m => { done = m; } };
+  waiters.push(w);
+  const until = Date.now() + ms;
+  while (done === null && Date.now() < until) {
+    await sleep(150);
+    if (done === null) await poll();
+  }
+  waiters = waiters.filter(x => x !== w);
+  if (done === null) throw new Error(what);
+  return done;
 }
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+const logLines = [];
+function log(t) {
+  logLines.push(new Date().toLocaleTimeString() + ' ' + t);
+  if (logLines.length > 80) logLines.shift();
+  const el = $('log'); if (el) el.textContent = logLines.join('\n');
+}
+async function writeCtrl(text) {
+  const v = new TextEncoder().encode(text);
+  log('→ ' + text.slice(0, 40));
+  await (ctrlChr.writeValueWithResponse ? ctrlChr.writeValueWithResponse(v) : ctrlChr.writeValue(v));
+}
 
-async function sendBook(b, ctrl, data, chunkRef) {
+async function sendBook(b, data, chunkRef) {
   b.state = 'sending'; b.pct = 0; b.note = 'Preparando…'; render();
   const bytes = new Uint8Array(await b.file.arrayBuffer());
   const crc = crc32(bytes).toString(16);
-  let name = b.file.name.replace(/[\\/|]/g, ' ');
+  let name = b.file.name.replace(/[\/|]/g, ' ');
   if (!/\.epub$/i.test(name)) name += '.epub';
   const enc = new TextEncoder();
   let header = `B|${bytes.length}|${crc}|${name}`;
   while (enc.encode(header).length > 300) { name = name.slice(0, -10) + '.epub'; header = `B|${bytes.length}|${crc}|${name}`; }
   acked = 0;
-  const ready = waitFor(m => m === 'R' || m.startsWith('ER|'), 15000, 'El lector no respondió');
-  await (ctrl.writeValueWithResponse ? ctrl.writeValueWithResponse(enc.encode(header)) : ctrl.writeValue(enc.encode(header)));
-  const r = await ready;
+  await writeCtrl(header);
+  const r = await waitFor(m => m === 'R' || m.startsWith('ER|'), 15000, 'El lector no respondió');
   if (r.startsWith('ER|')) throw new Error(r.slice(3));
 
   let sent = 0, lastAck = Date.now(), lastAckVal = 0;
@@ -220,13 +256,14 @@ async function sendBook(b, ctrl, data, chunkRef) {
     if (acked !== lastAckVal) { lastAckVal = acked; lastAck = Date.now(); }
     if (sent - acked >= WINDOW) {
       if (Date.now() - lastAck > 15000) throw new Error('El lector dejó de responder');
-      await sleep(8);
+      if (notifySeen) await sleep(8); else { await poll(); await sleep(20); }
       continue;
     }
     const n = Math.min(chunkRef.size, bytes.length - sent);
     try {
       await writeNR(bytes.subarray(sent, sent + n));
     } catch (err) {
+      log('envío falló (' + n + ' bytes): ' + (err.message || err));
       if (chunkRef.size > 20) { chunkRef.size = 20; continue; }   // small MTU: fall back to the minimum packet
       throw err;
     }
@@ -234,9 +271,8 @@ async function sendBook(b, ctrl, data, chunkRef) {
     const pct = Math.floor(sent * 100 / bytes.length);
     if (pct !== b.pct) { b.pct = pct; b.note = `Enviando… ${pct}%`; render(); }
   }
-  const result = waitFor(m => m.startsWith('OK|') || m.startsWith('ER|'), 30000, 'No llegó la confirmación');
-  await (ctrl.writeValueWithResponse ? ctrl.writeValueWithResponse(enc.encode('E')) : ctrl.writeValue(enc.encode('E')));
-  const res = await result;
+  await writeCtrl('E');
+  const res = await waitFor(m => m.startsWith('OK|') || m.startsWith('ER|'), 30000, 'No llegó la confirmación');
   if (res.startsWith('ER|')) throw new Error(res.slice(3));
   b.state = 'done'; b.pct = 100; b.note = 'En tu ladybug'; render();
 }
@@ -259,16 +295,18 @@ $('send').onclick = async () => {
     const svc = await gatt.getPrimaryService(SERVICE);
     const ctrl = await svc.getCharacteristic(CTRL);
     const data = await svc.getCharacteristic(DATA);
+    ctrlChr = ctrl; notifySeen = false; lastRead = '';
+    log('conectado; propiedades CTRL: ' + ['read', 'write', 'notify'].filter(p => ctrl.properties && ctrl.properties[p]).join(','));
     ctrl.addEventListener('characteristicvaluechanged', onNotify);
-    await ctrl.startNotifications();
+    try { await ctrl.startNotifications(); log('avisos activados'); } catch (e) { log('avisos no disponibles: ' + (e.message || e)); }
     const chunkRef = { size: 180 };
     for (let i = 0; i < todo.length; i++) {
       status('busy', `Enviando ${i + 1} de ${todo.length}. Deja la pantalla encendida.`);
-      try { await sendBook(todo[i], ctrl, data, chunkRef); ok++; }
+      try { await sendBook(todo[i], data, chunkRef); ok++; }
       catch (e) {
-        todo[i].state = 'error'; todo[i].note = e.message || 'Error'; bad++; render();
+        todo[i].state = 'error'; todo[i].note = e.message || 'Error'; bad++; render(); log('error: ' + (e.message || e));
         if (!device.gatt.connected) break;
-        try { await ctrl.writeValue(new TextEncoder().encode('C')); } catch (_) {}
+        try { await writeCtrl('C'); } catch (_) {}
       }
     }
     try { device.gatt.disconnect(); } catch (_) {}
